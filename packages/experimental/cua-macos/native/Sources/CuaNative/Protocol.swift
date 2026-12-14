@@ -50,11 +50,13 @@ struct NativeFailure: Error, Sendable {
     let code: String
     let message: String
     let accessibilityError: Int32?
+    let attribute: String?
 
-    init(code: String, message: String, accessibilityError: Int32? = nil) {
+    init(code: String, message: String, accessibilityError: Int32? = nil, attribute: String? = nil) {
         self.code = code
         self.message = message
         self.accessibilityError = accessibilityError
+        self.attribute = attribute
     }
 }
 
@@ -62,22 +64,28 @@ struct NativeRequest: Sendable {
     let id: String
     let method: String
     let params: JSONValue
+    /// Whether the client asked for the `prepare` frame of this request.
+    let prepare: Bool
 
     init(data: Data) throws {
+        let invalid = NativeFailure(code: "INVALID_REQUEST", message: "Expected id, method and params, and an optional boolean prepare")
         let decoded = try JSONDecoder().decode(JSONValue.self, from: data)
-        guard let object = decoded.object, Set(object.keys) == ["id", "method", "params"],
-              Self.envelopeSeparatorCount(data) == 2,
+        guard let object = decoded.object, Set(object.keys).subtracting(["prepare"]) == ["id", "method", "params"],
+              Self.envelopeSeparatorCount(data) == object.count - 1,
               let id = object["id"]?.string, let method = object["method"]?.string,
-              let params = object["params"] else {
-            throw NativeFailure(code: "INVALID_REQUEST", message: "Expected exactly id, method and params")
+              let params = object["params"] else { throw invalid }
+        switch object["prepare"] {
+        case nil: prepare = false
+        case .bool(let asked)?: prepare = asked
+        default: throw invalid
         }
         self.id = id
         self.method = method
         self.params = params
     }
 
-    // Foundation collapses repeated object keys. A validated three-field envelope
-    // must have exactly two separators outside strings and nested values.
+    // Foundation collapses repeated object keys. A validated envelope has one
+    // separator fewer than fields outside strings and nested values.
     private static func envelopeSeparatorCount(_ data: Data) -> Int {
         var depth = 0
         var quoted = false
@@ -102,7 +110,7 @@ struct NativeRequest: Sendable {
     }
 }
 
-struct ProcessIdentity: Equatable, Sendable {
+struct ProcessIdentity: Hashable, Sendable {
     let pid: Int32
     let startedSeconds: UInt64
     let startedMicroseconds: UInt64
@@ -138,12 +146,20 @@ struct WindowInfo: Sendable {
     let bounds: WindowBounds
     let isOnScreen: Bool
     let onCurrentSpace: Bool?
+    var layer: Int = 0
+
+    /// Normal windows remain discoverable for restoration, including when minimized or on another Space.
+    var isDiscoverable: Bool {
+        layer == 0 || (isOnScreen && onCurrentSpace != false && bounds.width > 0 && bounds.height > 0)
+    }
 
     var json: JSONValue {
-        .object([
-            "windowId": .number(Double(windowID)), "pid": .number(Double(pid)),
+        var record: [String: JSONValue] = [
+            "windowId": .string(String(windowID)),
             "appName": .string(appName), "title": .string(title), "bounds": bounds.json,
             "isOnScreen": .bool(isOnScreen), "onCurrentSpace": onCurrentSpace.map(JSONValue.bool) ?? .null,
-        ])
+        ]
+        if !isDiscoverable { record["cacheOnly"] = .bool(true) }
+        return .object(record)
     }
 }
